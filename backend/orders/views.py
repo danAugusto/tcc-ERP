@@ -1,22 +1,37 @@
 """Views do modulo de pedidos."""
 
 from decimal import Decimal
+from django.db.models import Count, Q
+from django.utils import timezone
 from rest_framework import generics
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 
 from .models import Pedido
-from .permissions import is_equipe
+from .permissions import PodeOperarPedidos, is_equipe
 from .serializers import PedidoSerializer
 from .services import transicionar_status
 from users.permissions import tem_permissao
+
+
+def inteiro_positivo(valor, campo, padrao=None):
+    """Converte valor de request.data em inteiro, respondendo 400 se invalido."""
+    if valor in (None, ''):
+        if padrao is not None:
+            return padrao
+        raise ValidationError({campo: 'Campo obrigatorio.'})
+    try:
+        numero = int(str(valor))
+    except ValueError:
+        raise ValidationError({campo: 'Informe um numero inteiro valido.'})
+    return numero
 
 
 class PedidoListCreateView(generics.ListCreateAPIView):
     """Lista ou cria pedidos, respeitando a visibilidade por perfil."""
 
     serializer_class = PedidoSerializer
-    queryset = Pedido.objects.all()
+    queryset = Pedido.objects.select_related('cliente', 'entregador', 'endereco', 'cancelled_by').prefetch_related('itens__produto')
 
     def get_queryset(self):
         queryset = super().get_queryset()
@@ -39,7 +54,10 @@ class PedidoListCreateView(generics.ListCreateAPIView):
         )
         if minimo > 0 and subtotal < minimo:
             raise ValidationError(f'O pedido mínimo é de R$ {minimo:.2f}'.replace('.', ',') + '.')
-        serializer.save(cliente=self.request.user)
+        serializer.save(
+            cliente=self.request.user, entregador=None,
+            valor_recebido=0, troco=0,
+        )
 
 
 class PedidoDetailView(generics.RetrieveUpdateDestroyAPIView):
@@ -161,12 +179,9 @@ class CloseShiftView(generics.GenericAPIView):
         if not tem_permissao(request.user, 'FECHAR_CAIXA'):
             raise PermissionDenied('Você não possui permissão para encerrar o expediente / fechar caixa.')
 
-        pedidos_para_arquivar = Pedido.objects.filter(status__in=['finalizado', 'cancelado'])
-        total_arquivados = pedidos_para_arquivar.count()
-
-        for pedido in pedidos_para_arquivar:
-            pedido.status = 'arquivado'
-            pedido.save(update_fields=['status', 'updated_at'])
+        total_arquivados = Pedido.objects.filter(status__in=['finalizado', 'cancelado']).update(
+            status='arquivado', updated_at=timezone.now()
+        )
 
         return Response({
             'arquivados': total_arquivados,
@@ -191,7 +206,7 @@ class OrderAddItemView(generics.GenericAPIView):
             )
 
         produto_id = request.data.get('produto')
-        quantidade = int(request.data.get('quantidade', 1))
+        quantidade = inteiro_positivo(request.data.get('quantidade'), 'quantidade', padrao=1)
 
         if not produto_id:
             raise ValidationError({'produto': 'O ID do produto e obrigatorio.'})
@@ -266,9 +281,7 @@ class OrderRemoveItemView(generics.GenericAPIView):
                 'Itens não podem ser removidos após o início do preparo do pedido.'
             )
 
-        item_id = request.data.get('item_id')
-        if not item_id:
-            raise ValidationError({'item_id': 'O ID do item e obrigatorio.'})
+        item_id = inteiro_positivo(request.data.get('item_id'), 'item_id')
 
         item = pedido.itens.filter(id=item_id).first()
         if not item:
@@ -302,7 +315,8 @@ class OrderRemoveItemView(generics.GenericAPIView):
         return Response(serializer.data, status=200)
 
 
-import random
+import hmac
+import secrets
 from django.contrib.auth import get_user_model
 from core.models import Configuracao
 
@@ -337,9 +351,7 @@ class AtribuirEntregadorView(generics.GenericAPIView):
             raise ValidationError(
                 f'Nao e possivel atribuir entregador a um pedido {pedido.get_status_display().lower()}.'
             )
-        entregador_id = request.data.get('entregador_id')
-        if not entregador_id:
-            raise ValidationError({'entregador_id': 'ID do entregador é obrigatório.'})
+        entregador_id = inteiro_positivo(request.data.get('entregador_id'), 'entregador_id')
 
         try:
             entregador = User.objects.select_related('perfil').get(id=entregador_id)
@@ -369,10 +381,13 @@ class AtribuirEntregadorView(generics.GenericAPIView):
         # Atribui entregador e gera PIN de entrega se não existir
         pedido.entregador = entregador
         if not pedido.codigo_pin_entrega:
-            pedido.codigo_pin_entrega = f'{random.randint(1000, 9999)}'
+            pedido.codigo_pin_entrega = f'{secrets.randbelow(10000):04d}'
         pedido.save(update_fields=['entregador', 'codigo_pin_entrega', 'updated_at'])
 
         return Response(self.get_serializer(pedido).data, status=200)
+
+
+MAX_TENTATIVAS_PIN = 5
 
 
 class ConfirmarEntregaView(generics.GenericAPIView):
@@ -396,7 +411,11 @@ class ConfirmarEntregaView(generics.GenericAPIView):
         comprovante_url = request.data.get('comprovante_url')
 
         if metodo == 'pin':
-            if not pin_informado or pin_informado != pedido.codigo_pin_entrega:
+            if pedido.tentativas_pin >= MAX_TENTATIVAS_PIN:
+                raise PermissionDenied('PIN bloqueado por excesso de tentativas. Procure a loja.')
+            if not pin_informado or not hmac.compare_digest(pin_informado, pedido.codigo_pin_entrega or ''):
+                pedido.tentativas_pin += 1
+                pedido.save(update_fields=['tentativas_pin'])
                 raise ValidationError({'pin': 'Código PIN incorreto.'})
         elif metodo in ('foto', 'assinatura'):
             if not comprovante_url:
@@ -436,17 +455,21 @@ class FalhaEntregaView(generics.GenericAPIView):
 class EntregadoresDisponiveisView(generics.GenericAPIView):
     """Lista entregadores disponíveis para despacho com contagem de pedidos ativos."""
 
+    permission_classes = [PodeOperarPedidos]
+
     def get(self, request, *args, **kwargs):
         cfg_limite = Configuracao.objects.filter(chave='LIMITE_PEDIDOS_ENTREGADOR').first()
         limite = int(cfg_limite.valor) if cfg_limite and cfg_limite.valor.isdigit() else 4
 
-        entregadores = User.objects.filter(perfil__role='entregador').select_related('perfil')
+        ativos = Q(entregas__status__in=['confirmado', 'em_preparo', 'pronto', 'retornando_base'])
+        entregadores = (
+            User.objects.filter(perfil__role='entregador')
+            .select_related('perfil')
+            .annotate(ativas=Count('entregas', filter=ativos))
+        )
         data = []
         for ent in entregadores:
-            ativas = Pedido.objects.filter(
-                entregador=ent,
-                status__in=['confirmado', 'em_preparo', 'pronto', 'retornando_base']
-            ).count()
+            ativas = ent.ativas
             data.append({
                 'id': ent.id,
                 'nome': f'{ent.first_name} {ent.last_name}'.strip() or ent.username,
@@ -456,4 +479,4 @@ class EntregadoresDisponiveisView(generics.GenericAPIView):
                 'limite_maximo': limite,
                 'disponivel_para_atribuir': ent.perfil.is_online and ativas < limite,
             })
-        return Response(data, status=200)
+        return Response(data, status=200)

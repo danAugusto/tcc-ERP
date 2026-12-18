@@ -56,7 +56,7 @@ if USE_HTTPS:
     SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SECURE = True
-    SECURE_HSTS_SECONDS = int(os.environ.get('HSTS_SECONDS', '0'))
+    SECURE_HSTS_SECONDS = int(os.environ.get('HSTS_SECONDS', '31536000'))
     SECURE_CONTENT_TYPE_NOSNIFF = True
 
 
@@ -190,6 +190,7 @@ REST_FRAMEWORK = {
     'DEFAULT_PERMISSION_CLASSES': (
         'rest_framework.permissions.IsAuthenticated',
     ),
+    'EXCEPTION_HANDLER': 'config.exceptions.erp_exception_handler',
     'DEFAULT_PAGINATION_CLASS': 'config.pagination.ErpPagination',
     'PAGE_SIZE': 200,
     # Atras do proxy reverso o IP real vem do X-Forwarded-For (1 proxy); em dev, direto (0)
